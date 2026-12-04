@@ -2,13 +2,30 @@
 """
 僵尸相关的枚举和类
 """
-from enum import IntEnum
+from enum import Enum, IntEnum, auto
 from typing import Self
 
 from .obj_base import ObjNode, property_i32, property_int_enum, property_f32, property_bool, property_u32, ObjId, \
     obj_list
 from ..basic import asm
 from ..rp_extend import ObjType
+
+
+class GarlicDirection(Enum):
+    """
+    僵尸啃蒜后的换行方向
+    """
+    UP = auto()
+    DOWN = auto()
+
+
+class TiedZombieWalkingMode(Enum):
+    """
+    穿领带僵尸的行走动画
+    """
+    ARM_SWING = auto()
+    ARM_HANG = auto()
+    DANCE = auto()
 
 
 class ZombieType(IntEnum):

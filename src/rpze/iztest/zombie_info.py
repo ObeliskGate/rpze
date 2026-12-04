@@ -1,25 +1,18 @@
-from enum import Enum, auto
-
 from ..structs.game_board import get_board
-from ..structs.zombie import Zombie
-
-
-class TiedZombieWalkingMode(Enum):
-    ARM_SWING = auto()
-    ARM_HANG = auto()
-    DANCE = auto()
+from ..structs.zombie import TiedZombieWalkingMode, Zombie
 
 
 def get_tied_zombie_walking_mode(zombie: Zombie) -> TiedZombieWalkingMode:
     """
-    获取穿着领带的僵尸行走模式
+    根据身体动画的起始帧识别穿领带僵尸的行走模式.
 
     Args:
-        zombie: 要获取行走模式的僵尸
+        zombie: 当前关卡中具有身体动画的领带僵尸
     Returns:
-        穿着领带的僵尸行走模式
+        摆臂行走 (ARM_SWING), 垂臂行走 (ARM_HANG) 或舞步 (DANCE)
     Raises:
-        ValueError: 如果无法识别行走模式
+        PvzStatusError: 当前游戏没有 Board
+        ValueError: 身体动画的起始帧不对应上述模式
     """
     ctler = zombie.controller
     rlist = get_board(ctler).reanimation_list

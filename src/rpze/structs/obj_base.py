@@ -670,7 +670,8 @@ def obj_list(node_cls: type[_T_node]) -> type[ObjList[_T_node]]:
                 before_indices[first_idx] = target_idx
 
                 self.at(before_idx).id.index = next_idx
-                before_indices[next_idx] = before_idx
+                if next_idx != max_length:
+                    before_indices[next_idx] = before_idx
 
             for idx in reversed(args):
                 _move_to_top(idx)

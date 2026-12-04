@@ -1,21 +1,20 @@
-"""Destructive integration smoke test for the UUID object metadata hooks.
-
-Set RP_GAME_PATH as usual, then run::
-
-    python smoke/uuid.py
-
-The script asks for exactly three operator transitions: enter any I,Zombie
-level, leave to the main menu, and re-enter a new I,Zombie Board.  Paused UUID
-checks finish their immediate assertions before a cleanup frame; every frame
-keeps all five IZombie brains alive so ordinary game cleanup can run safely.
+# -*- coding: utf_8 -*-
 """
+对象 UUID 和只读预测的游戏烟测, 会清空 IZombie 场景.
 
+设置 RP_GAME_PATH 后运行 python smoke/uuid.py, 按提示进入 IZombie, 退出到主菜单, 再重新进入.
+即时断言在推进清理帧前完成, 推进帧时保留五行脑子.
+
+检查追加分配、空闲链重排后追加, 以及自然发射的首枚子弹.
+计数器回绕和损坏链由离线检查覆盖, 本脚本不改写真实游戏的 UUID 计数器.
+"""
 from __future__ import annotations
 
 from collections.abc import Callable
 from typing import Any
 
 from rpze.basic import asm
+from rpze.basic.exception import PvzStatusError
 from rpze.basic.inject import InjectedGame
 from rpze.rp_extend import (
     OBJ_TYPE_INFO,
@@ -28,6 +27,7 @@ from rpze.structs.game_board import GameBoard, get_board
 from rpze.structs.griditem import Griditem, GriditemType
 from rpze.structs.plant import Plant, PlantType
 from rpze.structs.projectile import Projectile
+from rpze.structs.uuid import predict_uuids
 from rpze.structs.zombie import Zombie, ZombieType
 
 
@@ -230,6 +230,89 @@ def physical_single_free_realloc(
     assert object_list(board, type_).find(old_uuid) is None
     assert new_uuid.uuid_cnt != old_uuid.uuid_cnt
     return replacement, new_uuid
+
+
+def check_prediction(controller: Controller, board: GameBoard) -> None:
+    """在空白场景逐个比较预测 UUID 和实际分配结果."""
+    def allocation_state(type_: ObjType) -> tuple[int, int, int, int]:
+        array = controller.get_obj_array_ptr(type_)
+        assert array
+        high_water = controller.read_u32(array + 4)
+        head = controller.read_i32(array + 12)
+        live = controller.read_i32(array + 16)
+        assert high_water is not None and head is not None and live is not None
+        return controller.get_obj_next_uuid_cnt(type_), head, high_water, live
+
+    def predict_unchanged(type_: ObjType, count: int) -> tuple[ObjUuid, ...]:
+        before = tuple(allocation_state(t) for t in OBJ_TYPES)
+        predicted = predict_uuids(board, type_, count)
+        assert tuple(allocation_state(t) for t in OBJ_TYPES) == before
+        return predicted
+
+    # Only reset an actually empty plant array; the five brains remain intact.
+    assert board.plant_list.obj_num == 0
+    board.plant_list.reset_stack()
+    for type_ in OBJ_TYPES:
+        assert predict_unchanged(type_, 0) == ()
+    for bad_count, error in (
+        (-1, ValueError),
+        (True, TypeError),
+        (1.5, TypeError),
+        ("1", TypeError),
+        (OBJ_UUID_SLOT_COUNT + 1, ValueError),
+    ):
+        before = tuple(allocation_state(t) for t in OBJ_TYPES)
+        try:
+            predict_uuids(board, ObjType.PLANT, bad_count)
+        except error:
+            pass
+        else:
+            raise AssertionError(f"prediction accepted invalid count {bad_count!r}")
+        assert tuple(allocation_state(t) for t in OBJ_TYPES) == before
+    for bad_board, bad_type in ((None, ObjType.PLANT), (board, 0)):
+        try:
+            predict_uuids(bad_board, bad_type, 0)
+        except TypeError:
+            pass
+        else:
+            raise AssertionError("zero-count prediction skipped argument validation")
+
+    predicted = predict_unchanged(ObjType.PLANT, 3)
+    assert tuple(uuid.index for uuid in predicted) == (0, 1, 2)
+    plants = []
+    for expected in predicted:
+        plant, actual = exact_allocation(
+            controller, ObjType.PLANT, factory_for(board, ObjType.PLANT)
+        )
+        assert actual == expected
+        assert_python_lookup(board, ObjType.PLANT, expected, plant.base_ptr)
+        plants.append(plant)
+
+    plants[0].die()
+    plants[2].die()
+    skip_cleanup_frame(controller, board)
+    assert board.plant_list.obj_num == 1
+    assert board.plant_list.find(predicted[0]) is None
+    assert board.plant_list.find(predicted[2]) is None
+    assert board.plant_list.find(predicted[1]) is not None
+    # This existing helper sets the fixture's order, not the predictor.
+    board.plant_list.set_next_idx(2, 0)
+    predicted = predict_unchanged(ObjType.PLANT, 3)
+    assert tuple(uuid.index for uuid in predicted) == (2, 0, 3)
+    for expected in predicted:
+        plant, actual = exact_allocation(
+            controller, ObjType.PLANT, factory_for(board, ObjType.PLANT)
+        )
+        assert actual == expected
+        assert_python_lookup(board, ObjType.PLANT, expected, plant.base_ptr)
+
+    for type_ in (ObjType.ZOMBIE, ObjType.GRID_ITEM):
+        predicted = predict_unchanged(type_, 2)
+        for expected in predicted:
+            obj, actual = exact_allocation(controller, type_, factory_for(board, type_))
+            assert actual == expected
+            assert_python_lookup(board, type_, expected, obj.base_ptr)
+    prepare_empty_board(controller, board)
 
 
 def check_plant_path(controller: Controller, board: GameBoard) -> None:
@@ -472,8 +555,15 @@ def check_projectile_path(controller: Controller, board: GameBoard) -> None:
     zombie, zombie_uuid = exact_allocation(
         controller, ObjType.ZOMBIE, factory_for(board, ObjType.ZOMBIE)
     )
+    # This fixture has one shooter and no existing projectiles. Predict before
+    # wait_for_projectile triggers its shot; the first real allocation must match.
+    predicted_projectile, = predict_uuids(board, ObjType.PROJECTILE)
     projectile, projectile_uuid = wait_for_projectile(
         controller, board, plant, baseline
+    )
+    assert projectile_uuid == predicted_projectile
+    assert_python_lookup(
+        board, ObjType.PROJECTILE, predicted_projectile, projectile.base_ptr
     )
 
     before_free = next_counts(controller)
@@ -773,6 +863,7 @@ def check_board_transition(
     old_uuids: dict[ObjType, list[ObjUuid]],
 ) -> GameBoard:
     """Check unpublish, then observe and validate a newly published Board."""
+    old_board = board
     wait_for_operator(
         controller,
         "请退出关卡，等待游戏主菜单显示，然后回终端按 Enter... ",
@@ -783,6 +874,13 @@ def check_board_transition(
         assert controller.get_obj_array_ptr(type_) == 0
         assert controller.get_obj_block_ptr(type_) == 0
         assert controller.get_obj_max_size(type_) == 0
+    assert predict_uuids(old_board, ObjType.PLANT, 0) == ()
+    try:
+        predict_uuids(old_board, ObjType.PLANT)
+    except PvzStatusError:
+        pass
+    else:
+        raise AssertionError("prediction accepted a Board while on the menu")
 
     # All old UUIDs are invalid while the Board is absent.
     for uuids in old_uuids.values():
@@ -824,6 +922,15 @@ def check_board_transition(
     board = get_board(controller)
     after_get_board = assert_getters_stable(controller)
     assert after_get_board == before_get_board
+    # Wrappers carry addresses, not scene generations. If the allocator reuses
+    # the same Board address, existing APIs cannot distinguish the old wrapper.
+    if old_board.base_ptr != board.base_ptr:
+        try:
+            predict_uuids(old_board, ObjType.PLANT)
+        except PvzStatusError:
+            pass
+        else:
+            raise AssertionError("prediction accepted a stale Board address")
     for type_ in OBJ_TYPES:
         assert controller.get_obj_array_ptr(type_) == (
             board.base_ptr + type_.BOARD_ARRAY_OFFSET
@@ -841,6 +948,7 @@ def run_checks(controller: Controller) -> None:
 
     board = get_board(controller)
     prepare_empty_board(controller, board)
+    check_prediction(controller, board)
     check_public_api(controller)
     check_allocation_paths(controller, board)
 
@@ -852,6 +960,8 @@ def run_checks(controller: Controller) -> None:
     before_leave_next = next_counts(controller)
     old_uuids = all_live_uuids(controller)
     board = check_board_transition(controller, board, before_leave_next, old_uuids)
+    prepare_empty_board(controller, board)
+    check_prediction(controller, board)
 
     # The new Board must use the same manager history.  Repeat every real path
     # (including natural Projectile firing) after the transition.

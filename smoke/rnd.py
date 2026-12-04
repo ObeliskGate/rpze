@@ -1,7 +1,9 @@
-"""Destructive RND integration smoke: replaces the current IZombie fixture.
+# -*- coding: utf_8 -*-
+"""
+随机数配置的游戏烟测, 会清空当前 IZombie 场景.
 
-Set RP_GAME_PATH and run python smoke/rnd.py. --auto-enter uses the project's
-real enter_ize helper instead of requiring manual entry; it destroys saved setup.
+设置 RP_GAME_PATH 后运行 python smoke/rnd.py.
+--auto-enter 使用项目的 enter_ize 自动进入关卡, 会覆盖已有布置.
 """
 from __future__ import annotations
 
@@ -21,15 +23,14 @@ from rpze.rp_extend import (
     SyncMethod,
     UuidRndHook,
 )
-from rpze.iztest.zombie_info import (
-    TiedZombieWalkingMode,
-    get_tied_zombie_walking_mode,
-)
+from rpze.iztest.zombie_info import get_tied_zombie_walking_mode
+from rpze.rnd import RndHooks
 from rpze.structs import game_board as game_board_module
 from rpze.structs.game_board import GameBoard, get_board
 from rpze.structs.griditem import GriditemType
-from rpze.structs.plant import PlantType
-from rpze.structs.zombie import ZombieType
+from rpze.structs.plant import BowlingDirection, PlantType
+from rpze.structs.uuid import predict_uuids
+from rpze.structs.zombie import GarlicDirection, TiedZombieWalkingMode, ZombieType
 
 
 IZOMBIE_BRAIN_ROWS = tuple(range(5))
@@ -70,14 +71,10 @@ def prepare_board(controller: Controller, board: GameBoard) -> None:
 def integer_birth(controller: Controller, board: GameBoard) -> None:
     """验证整数 RND 的出生即时字段,死亡回收和槽位复用契约."""
     hook = UuidRndHook.PLANT_ATTACK_INITIAL
-    # 这是根据当前计数器和空闲链的预测,不是向游戏预留 UUID 或槽位.
-    predicted = ObjUuid(
-        controller.get_obj_next_uuid_cnt(ObjType.PLANT),
-        board.plant_list.next_index,
-        ObjType.PLANT,
-    )
-    controller.rnd_uuid_set_default(hook, 11)
-    controller.rnd_uuid_set(hook, predicted, 7)
+    rnd = RndHooks(controller)
+    predicted, = predict_uuids(board, ObjType.PLANT)
+    rnd[hook].set_default(11)
+    rnd[hook, predicted] = 7
     plant = board.new_plant(0, 0, PlantType.PEASHOOTER)
 
     # 出生返回后先检查 UUID 和字段;帧推进可能改变字段,不能代替这个即时契约.
@@ -142,15 +139,12 @@ def plant_hooks(controller: Controller, board: GameBoard) -> None:
         UuidRndHook.PLANT_PRODUCTION_INTERVAL,
         UuidRndHook.PLANT_KERNEL_BUTTER,
     )
+    rnd = RndHooks(controller)
     plants = []
     zombies = []
 
     def next_plant_uuid() -> ObjUuid:
-        return ObjUuid(
-            controller.get_obj_next_uuid_cnt(ObjType.PLANT),
-            board.plant_list.next_index,
-            ObjType.PLANT,
-        )
+        return predict_uuids(board, ObjType.PLANT)[0]
 
     def cleanup_scene() -> None:
         for zombie in zombies:
@@ -182,9 +176,10 @@ def plant_hooks(controller: Controller, board: GameBoard) -> None:
         """
         assert asm.run(code, controller)
 
-    def configure(hook: UuidRndHook, exact_uuid: ObjUuid, exact: int, default: int) -> None:
-        controller.rnd_uuid_set_default(hook, default)
-        controller.rnd_uuid_set(hook, exact_uuid, exact)
+    def configure(hook: UuidRndHook, exact_uuid: ObjUuid,
+                  exact: int | bool, default: int | bool) -> None:
+        rnd[hook].set_default(default)
+        rnd[hook, exact_uuid] = exact
 
     try:
         # 攻击间隔在完整植物帧中先减到零,续值再经过 RND 后写回倒计时.
@@ -241,7 +236,7 @@ def plant_hooks(controller: Controller, board: GameBoard) -> None:
 
         # 玉米投手在真实攻击帧中创建子弹,精确对象出黄油,其他对象出玉米粒.
         exact_uuid = next_plant_uuid()
-        configure(UuidRndHook.PLANT_KERNEL_BUTTER, exact_uuid, 0, 1)
+        configure(UuidRndHook.PLANT_KERNEL_BUTTER, exact_uuid, True, False)
         exact = board.new_plant(0, 0, PlantType.KERNELPULT)
         default = board.new_plant(1, 0, PlantType.KERNELPULT)
         assert exact.uuid == exact_uuid
@@ -486,6 +481,161 @@ def configuration(controller: Controller) -> None:
           "capacity/overwrite/order/isolation/validation/fp32 bits", flush=True)
 
 
+def upper_configuration(controller: Controller) -> None:
+    """用真实共享内存验证公开映射接口的行为."""
+    c = controller
+    rnd = RndHooks(c)
+    other = RndHooks(c)
+    hook = UuidRndHook.PLANT_KERNEL_BUTTER
+    values = rnd[hook]
+    u1, u2, missing = (ObjUuid(n, 0, ObjType.PLANT) for n in (1, 2, 3))
+    z = ObjUuid(1, 0, ObjType.ZOMBIE)
+
+    def raises(error, operation, key=None):
+        try:
+            operation()
+        except error as exc:
+            if key is not None:
+                assert exc.args == (key,), exc.args
+        else:
+            raise AssertionError(f"expected {error.__name__}")
+
+    rnd.reset()
+    try:
+        values.set_default(False)
+        values[u1] = True
+        rnd[hook, u2] = False
+        assert len(values) == 2 and dict(values) == {u1: True, u2: False}
+        assert rnd[hook, u1] is True and values[u2] is False
+        assert missing not in values and values.get(missing) is None
+        assert values.resolve(missing) is False
+        assert rnd.get((hook, missing), "absent") == "absent"
+        rnd[hook, u1] = False
+        assert values[u1] is False
+        del rnd[hook, u1]
+        raises(KeyError, lambda: values[u1], u1)
+        raises(KeyError, lambda: rnd[hook, u1], u1)
+        raises(KeyError, lambda: values.__delitem__(u1), u1)
+        raises(KeyError, lambda: rnd.__delitem__((hook, u1)), u1)
+        other[hook, u1] = True
+        assert values[u1] is True
+        c.rnd_uuid_set(hook, u1, 1)
+        assert values[u1] is False and other[hook, u1] is False
+        c.rnd_uuid_remove(hook, u1)
+        assert u1 not in values
+        rnd.set((hook, u1), True)
+        assert values.resolve(u1) is True
+        assert rnd.remove((hook, u1)) and not rnd.remove((hook, u1))
+        c.rnd_clear(hook)
+        assert len(values) == 0 and values.get_default() is None
+
+        values.update({u1: True, u2: False})
+        assert set(values.keys()) == {u1, u2}
+        assert set(values.items()) == {(u1, True), (u2, False)}
+        assert sorted(values.values()) == [False, True]
+        assert values.pop(u1) is True
+        assert values.setdefault(u1, False) is False
+        assert values.setdefault(u2, True) is False
+        raises(TypeError, lambda: values.setdefault(missing))
+        snapshot = list(values.items())
+        for uuid, _ in snapshot:
+            del values[uuid]
+        assert dict(snapshot) == {u1: False, u2: False} and len(values) == 0
+        values.set(u1, True)
+        keys_snapshot = iter(values)
+        values.clear()
+        values[u2] = False
+        assert list(keys_snapshot) == [u1]
+        assert values.popitem() == (u2, False)
+        assert values == {}
+        values.set_default(False)
+        values[u1] = True
+        values.clear()
+        assert len(values) == 0 and values.get_default() is False and values.enabled
+        assert values.remove_default() and not values.remove_default()
+        assert not values.enabled
+        values.set_default(True)
+        values[u1] = False
+        values.reset()
+        assert not values.enabled and values.get_default() is None and len(values) == 0
+
+        global_hook = RndHook.BOARD_ACTIVATION_RATIO
+        rnd[global_hook] = 0.6
+        expected = struct.unpack("=f", struct.pack("=f", 0.6))[0]
+        assert rnd[global_hook] == expected and global_hook in rnd
+        rnd[RndHook.CHALLENGE_IZE_PLANT_REDUCTION] = 0
+        assert rnd.get(RndHook.CHALLENGE_IZE_PLANT_REDUCTION) == 0
+        assert rnd.remove(RndHook.CHALLENGE_IZE_PLANT_REDUCTION)
+        assert not rnd.remove(RndHook.CHALLENGE_IZE_PLANT_REDUCTION)
+        raises(KeyError, lambda: rnd[RndHook.CHALLENGE_IZE_PLANT_REDUCTION],
+               RndHook.CHALLENGE_IZE_PLANT_REDUCTION)
+        values[u1] = True
+        int_map = rnd[UuidRndHook.PLANT_ATTACK_INTERVAL]
+        int_map[u1] = 7
+        failures = [
+            (TypeError, lambda: rnd[1]),
+            (TypeError, lambda: rnd[(hook,)]),
+            (TypeError, lambda: rnd[(hook, u1, u2)]),
+            (TypeError, lambda: rnd.__setitem__(hook, True)),
+            (TypeError, lambda: rnd.__delitem__(hook)),
+            (TypeError, lambda: rnd.get(hook)),
+            (TypeError, lambda: rnd.remove(hook)),
+            (TypeError, lambda: hook in rnd),
+            (TypeError, lambda: values.__setitem__(z, True)),
+            (TypeError, lambda: values.__setitem__(u1, None)),
+            (TypeError, lambda: int_map.__setitem__(u1, True)),
+            (TypeError, lambda: rnd.__setitem__(
+                (UuidRndHook.ZOMBIE_GARLIC_DIRECTION, z), BowlingDirection.UP)),
+            (ValueError, lambda: values.__setitem__(ObjUuid(), True)),
+            (ValueError, lambda: values.__setitem__(ObjUuid(1, 1024, ObjType.PLANT), True)),
+            (ValueError, lambda: int_map.__setitem__(u1, 2**31)),
+            (ValueError, lambda: int_map.__setitem__(u1, -2**31 - 1)),
+        ]
+        failures.extend((ValueError, lambda v=v: rnd.__setitem__(global_hook, v))
+                        for v in (math.nan, math.inf, 1e100, 10**1000))
+        failures.extend((NotImplementedError, operation) for operation in (
+            lambda: rnd[RndHook.BOARD_LOOT],
+            lambda: rnd.__setitem__(RndHook.BOARD_LOOT, 0),
+            lambda: rnd.__delitem__(RndHook.BOARD_LOOT),
+            lambda: rnd.get(RndHook.BOARD_LOOT),
+            lambda: rnd.set(RndHook.BOARD_LOOT, 0),
+            lambda: rnd.remove(RndHook.BOARD_LOOT),
+            lambda: RndHook.BOARD_LOOT in rnd,
+            lambda: rnd.enabled(RndHook.BOARD_LOOT),
+            lambda: rnd.reset(RndHook.BOARD_LOOT),
+        ))
+        for error, operation in failures:
+            raises(error, operation)
+            assert values[u1] is True and int_map[u1] == 7
+            assert rnd[global_hook] == expected
+
+        direction = UuidRndHook.ZOMBIE_GARLIC_DIRECTION
+        directions = rnd[direction]
+        c.rnd_uuid_set(direction, z, 2)
+        raises(ValueError, lambda: directions[z])
+        raises(ValueError, lambda: rnd.get((direction, z)))
+        assert z in directions and (direction, z) in rnd
+        del rnd[direction, z]
+        c.rnd_uuid_set(direction, z, 2)
+        assert directions.remove(z)
+        c.rnd_uuid_set_default(direction, 2)
+        raises(ValueError, directions.get_default)
+        assert directions.remove_default()
+        c.rnd_uuid_set_default(direction, 2)
+        c.rnd_uuid_set(direction, z, 2)
+        directions.reset()
+        assert not directions.enabled
+        del rnd[global_hook]
+        assert global_hook not in rnd
+        c.rnd_set(RndHook.BOARD_LOOT, 17)
+        rnd.reset()
+        assert c.rnd_get(RndHook.BOARD_LOOT) is None
+        assert not values.enabled and len(values) == 0
+    finally:
+        rnd.reset()
+    print("PASS upper RND mapping, semantic values, raw interoperability and errors", flush=True)
+
+
 def prepared_state(controller: Controller) -> None:
     """非 prepared 状态拒绝配置;恢复控制后原配置仍在."""
     c = controller
@@ -521,6 +671,20 @@ def prepared_state(controller: Controller) -> None:
     c.rnd_set(g, 17)
     c.end()
     try:
+        # Bindings are lazy; all real storage operations still need prepared.
+        rnd = RndHooks(c)
+        view = rnd[h]
+        assert rnd[h] is view
+        operations += (
+            lambda: len(view), lambda: iter(view), lambda: view[u],
+            lambda: view.__setitem__(u, 1), lambda: view.remove(u),
+            lambda: view.get_default(), lambda: view.set_default(1),
+            lambda: view.remove_default(), lambda: view.clear(), lambda: view.reset(),
+            lambda: rnd[h, u], lambda: rnd.__setitem__((h, u), 1),
+            lambda: rnd[RndHook.BOARD_WAVE_COUNTDOWN],
+            lambda: rnd.__setitem__(RndHook.BOARD_WAVE_COUNTDOWN, 1),
+            lambda: rnd.enabled(h), lambda: rnd.reset(),
+        )
         rejected()
     finally:
         c.start()
@@ -560,13 +724,10 @@ def zombie_hooks(controller: Controller, board: GameBoard) -> None:
     default_int = 777
     zombies = []
     plants = []
+    rnd = RndHooks(controller)
 
     def next_uuid() -> ObjUuid:
-        return ObjUuid(
-            controller.get_obj_next_uuid_cnt(ObjType.ZOMBIE),
-            board.zombie_list.next_index,
-            ObjType.ZOMBIE,
-        )
+        return predict_uuids(board, ObjType.ZOMBIE)[0]
 
     def direct_zombie(expected_uuid: ObjUuid, row: int, zombie_type: ZombieType):
         """通过 Board::AddZombie 保留出生初始化,避免 IZombie 覆盖出生坐标."""
@@ -619,20 +780,17 @@ def zombie_hooks(controller: Controller, board: GameBoard) -> None:
         reset_scene()
         board.is_dance_mode = False
         walk_hook = UuidRndHook.TIED_ZOMBIE_WALK_ANIM
-        controller.rnd_uuid_set_default(walk_hook, 1)
+        rnd[walk_hook].set_default(TiedZombieWalkingMode.ARM_SWING)
         exact_uuid = next_uuid()
         # Configure the predicted UUID before Board::AddZombie reaches LoadReanim.
-        controller.rnd_uuid_set(walk_hook, exact_uuid, 0)
+        rnd[walk_hook, exact_uuid] = TiedZombieWalkingMode.ARM_HANG
         exact_zombie = direct_zombie(exact_uuid, 2, ZombieType.NORMAL)
         exact_mode = get_tied_zombie_walking_mode(exact_zombie)
         default_uuid = next_uuid()
         default_zombie = direct_zombie(default_uuid, 1, ZombieType.NORMAL)
         default_mode = get_tied_zombie_walking_mode(default_zombie)
-        expected_modes = {
-            TiedZombieWalkingMode.ARM_SWING,
-            TiedZombieWalkingMode.ARM_HANG,
-        }
-        assert {exact_mode, default_mode} == expected_modes, (exact_mode, default_mode)
+        assert exact_mode is TiedZombieWalkingMode.ARM_HANG, exact_mode
+        assert default_mode is TiedZombieWalkingMode.ARM_SWING, default_mode
         cleanup_scene()
         print(
             "PASS TIED_ZOMBIE_WALK_ANIM: predicted UUID exact/default walk modes",
@@ -647,9 +805,9 @@ def zombie_hooks(controller: Controller, board: GameBoard) -> None:
             (UuidRndHook.ZOMBIE_SPAWN_GARGANTUAR, ZombieType.GARGANTUAR, 845),
         ):
             reset_scene()
-            controller.rnd_uuid_set_default(hook, default_int)
+            rnd[hook].set_default(default_int)
             exact_uuid = next_uuid()
-            controller.rnd_uuid_set(hook, exact_uuid, exact_int)
+            rnd[hook, exact_uuid] = exact_int
             exact_zombie = direct_zombie(exact_uuid, 2, zombie_type)
             assert exact_zombie.x == offset + exact_int
             default_uuid = next_uuid()
@@ -658,11 +816,11 @@ def zombie_hooks(controller: Controller, board: GameBoard) -> None:
             cleanup_scene()
 
         reset_scene()
-        controller.rnd_uuid_set_default(UuidRndHook.ZOMBIE_SPEED_JACK, 2.0)
-        controller.rnd_uuid_set_default(UuidRndHook.ZOMBIE_JACK_COUNTDOWN, default_int)
-        controller.rnd_uuid_set_default(UuidRndHook.ZOMBIE_JACK_EARLY_EXPLOSION, 1)
+        rnd[UuidRndHook.ZOMBIE_SPEED_JACK].set_default(2.0)
+        rnd[UuidRndHook.ZOMBIE_JACK_COUNTDOWN].set_default(default_int)
+        rnd[UuidRndHook.ZOMBIE_JACK_EARLY_EXPLOSION].set_default(False)
         exact_uuid = next_uuid()
-        controller.rnd_uuid_set(UuidRndHook.ZOMBIE_JACK_COUNTDOWN, exact_uuid, exact_int)
+        rnd[UuidRndHook.ZOMBIE_JACK_COUNTDOWN, exact_uuid] = exact_int
         exact_zombie = direct_zombie(exact_uuid, 2, ZombieType.JACK_IN_THE_BOX)
         assert exact_zombie.dx == 2.0
         assert controller.read_i32(exact_zombie.base_ptr + 0x68) == 466
@@ -672,11 +830,11 @@ def zombie_hooks(controller: Controller, board: GameBoard) -> None:
         cleanup_scene()
 
         reset_scene()
-        controller.rnd_uuid_set_default(UuidRndHook.ZOMBIE_SPEED_JACK, 2.0)
-        controller.rnd_uuid_set_default(UuidRndHook.ZOMBIE_JACK_COUNTDOWN, exact_int)
-        controller.rnd_uuid_set_default(UuidRndHook.ZOMBIE_JACK_EARLY_EXPLOSION, 1)
+        rnd[UuidRndHook.ZOMBIE_SPEED_JACK].set_default(2.0)
+        rnd[UuidRndHook.ZOMBIE_JACK_COUNTDOWN].set_default(exact_int)
+        rnd[UuidRndHook.ZOMBIE_JACK_EARLY_EXPLOSION].set_default(False)
         exact_uuid = next_uuid()
-        controller.rnd_uuid_set(UuidRndHook.ZOMBIE_JACK_EARLY_EXPLOSION, exact_uuid, 0)
+        rnd[UuidRndHook.ZOMBIE_JACK_EARLY_EXPLOSION, exact_uuid] = True
         exact_zombie = direct_zombie(exact_uuid, 2, ZombieType.JACK_IN_THE_BOX)
         assert exact_zombie.dx == 2.0
         assert controller.read_i32(exact_zombie.base_ptr + 0x68) == 154
@@ -686,9 +844,9 @@ def zombie_hooks(controller: Controller, board: GameBoard) -> None:
         cleanup_scene()
 
         reset_scene()
-        controller.rnd_uuid_set_default(UuidRndHook.ZOMBIE_BUNGEE_HEIGHT, default_int)
+        rnd[UuidRndHook.ZOMBIE_BUNGEE_HEIGHT].set_default(default_int)
         exact_uuid = next_uuid()
-        controller.rnd_uuid_set(UuidRndHook.ZOMBIE_BUNGEE_HEIGHT, exact_uuid, exact_int)
+        rnd[UuidRndHook.ZOMBIE_BUNGEE_HEIGHT, exact_uuid] = exact_int
         exact_zombie = direct_zombie(exact_uuid, 2, ZombieType.BUNGEE)
         assert controller.read_u32(exact_zombie.base_ptr + 0x84) == float_bits(3017.0)
         default_uuid = next_uuid()
@@ -702,9 +860,9 @@ def zombie_hooks(controller: Controller, board: GameBoard) -> None:
             (UuidRndHook.ZOMBIE_POGO_INITIAL, ZombieType.POGO, 18, 778),
         ):
             reset_scene()
-            controller.rnd_uuid_set_default(hook, default_int)
+            rnd[hook].set_default(default_int)
             exact_uuid = next_uuid()
-            controller.rnd_uuid_set(hook, exact_uuid, exact_int)
+            rnd[hook, exact_uuid] = exact_int
             exact_zombie = direct_zombie(exact_uuid, 2, zombie_type)
             assert controller.read_i32(exact_zombie.base_ptr + 0x68) == exact_phase
             default_uuid = next_uuid()
@@ -713,11 +871,11 @@ def zombie_hooks(controller: Controller, board: GameBoard) -> None:
             cleanup_scene()
 
         reset_scene()
-        controller.rnd_uuid_set_default(UuidRndHook.ZOMBIE_SPEED_NORMAL, 1.0)
-        controller.rnd_uuid_set_default(UuidRndHook.ZOMBIE_JALAPENO_COUNTDOWN, default_int)
+        rnd[UuidRndHook.ZOMBIE_SPEED_NORMAL].set_default(1.0)
+        rnd[UuidRndHook.ZOMBIE_JALAPENO_COUNTDOWN].set_default(default_int)
         exact_uuid = next_uuid()
-        controller.rnd_uuid_set(UuidRndHook.ZOMBIE_SPEED_NORMAL, exact_uuid, 1.0)
-        controller.rnd_uuid_set(UuidRndHook.ZOMBIE_JALAPENO_COUNTDOWN, exact_uuid, exact_int)
+        rnd[UuidRndHook.ZOMBIE_SPEED_NORMAL, exact_uuid] = 1.0
+        rnd[UuidRndHook.ZOMBIE_JALAPENO_COUNTDOWN, exact_uuid] = exact_int
         exact_zombie = direct_zombie(exact_uuid, 2, ZombieType.JALAPENO_HEAD)
         assert exact_zombie.dx == 1.0
         assert controller.read_i32(exact_zombie.base_ptr + 0x68) == 584
@@ -727,15 +885,15 @@ def zombie_hooks(controller: Controller, board: GameBoard) -> None:
         cleanup_scene()
 
         reset_scene()
-        controller.rnd_uuid_set_default(UuidRndHook.ZOMBIE_GARLIC_DIRECTION, 1)
-        controller.rnd_uuid_set_default(UuidRndHook.ZOMBIE_SPEED_NORMAL, 2.0)
-        controller.rnd_uuid_set_default(UuidRndHook.ZOMBIE_SPAWN_OTHER, 0)
+        rnd[UuidRndHook.ZOMBIE_GARLIC_DIRECTION].set_default(GarlicDirection.UP)
+        rnd[UuidRndHook.ZOMBIE_SPEED_NORMAL].set_default(2.0)
+        rnd[UuidRndHook.ZOMBIE_SPAWN_OTHER].set_default(0)
         garlic = board.new_plant(2, 8, PlantType.GARLIC)
         assert garlic is not None
         plants.append(garlic)
         exact_uuid = next_uuid()
-        controller.rnd_uuid_set(UuidRndHook.ZOMBIE_GARLIC_DIRECTION, exact_uuid, 0)
-        controller.rnd_uuid_set(UuidRndHook.ZOMBIE_SPAWN_OTHER, exact_uuid, 0)
+        rnd[UuidRndHook.ZOMBIE_GARLIC_DIRECTION, exact_uuid] = GarlicDirection.DOWN
+        rnd[UuidRndHook.ZOMBIE_SPAWN_OTHER, exact_uuid] = 0
         exact_zombie = direct_zombie(exact_uuid, 2, ZombieType.NORMAL)
         controller.skip_frames(300)
         assert exact_zombie.row == 3
@@ -749,9 +907,9 @@ def zombie_hooks(controller: Controller, board: GameBoard) -> None:
         cleanup_scene()
 
         reset_scene()
-        controller.rnd_uuid_set_default(UuidRndHook.ZOMBIE_FREEZE_FIRST, default_int)
+        rnd[UuidRndHook.ZOMBIE_FREEZE_FIRST].set_default(default_int)
         exact_uuid = next_uuid()
-        controller.rnd_uuid_set(UuidRndHook.ZOMBIE_FREEZE_FIRST, exact_uuid, exact_int)
+        rnd[UuidRndHook.ZOMBIE_FREEZE_FIRST, exact_uuid] = exact_int
         exact_zombie = direct_zombie(exact_uuid, 2, ZombieType.NORMAL)
         call_engine(0x5323c0, exact_zombie)
         assert exact_zombie.freeze_cd == 417
@@ -763,11 +921,11 @@ def zombie_hooks(controller: Controller, board: GameBoard) -> None:
         cleanup_scene()
 
         reset_scene()
-        controller.rnd_uuid_set_default(UuidRndHook.ZOMBIE_FREEZE_FIRST, exact_int)
-        controller.rnd_uuid_set_default(UuidRndHook.ZOMBIE_FREEZE_REPEAT, default_int)
+        rnd[UuidRndHook.ZOMBIE_FREEZE_FIRST].set_default(exact_int)
+        rnd[UuidRndHook.ZOMBIE_FREEZE_REPEAT].set_default(default_int)
         exact_uuid = next_uuid()
-        controller.rnd_uuid_set(UuidRndHook.ZOMBIE_FREEZE_FIRST, exact_uuid, exact_int)
-        controller.rnd_uuid_set(UuidRndHook.ZOMBIE_FREEZE_REPEAT, exact_uuid, 23)
+        rnd[UuidRndHook.ZOMBIE_FREEZE_FIRST, exact_uuid] = exact_int
+        rnd[UuidRndHook.ZOMBIE_FREEZE_REPEAT, exact_uuid] = 23
         exact_zombie = direct_zombie(exact_uuid, 2, ZombieType.NORMAL)
         call_engine(0x5323c0, exact_zombie)
         assert exact_zombie.freeze_cd == 417
@@ -788,9 +946,9 @@ def zombie_hooks(controller: Controller, board: GameBoard) -> None:
             (UuidRndHook.ZOMBIE_SPEED_NORMAL, ZombieType.NORMAL),
         ):
             reset_scene()
-            controller.rnd_uuid_set_default(hook, 0.25)
+            rnd[hook].set_default(0.25)
             exact_uuid = next_uuid()
-            controller.rnd_uuid_set(hook, exact_uuid, 0.125)
+            rnd[hook, exact_uuid] = 0.125
             exact_zombie = direct_zombie(exact_uuid, 2, zombie_type)
             assert controller.read_u32(exact_zombie.base_ptr + 0x34) == 0x3e000000
             default_uuid = next_uuid()
@@ -809,13 +967,10 @@ def zombie_hooks(controller: Controller, board: GameBoard) -> None:
 def float_birth(controller: Controller, board: GameBoard) -> None:
     """验证浮点 RND 的出生即时位模式,并在完整帧后验证死亡回收."""
     h = UuidRndHook.ZOMBIE_SPEED_NORMAL
-    uuid = ObjUuid(
-        controller.get_obj_next_uuid_cnt(ObjType.ZOMBIE),
-        board.zombie_list.next_index,
-        ObjType.ZOMBIE,
-    )
-    controller.rnd_uuid_set_default(h, 0.25)
-    controller.rnd_uuid_set(h, uuid, 0.125)
+    rnd = RndHooks(controller)
+    uuid, = predict_uuids(board, ObjType.ZOMBIE)
+    rnd[h].set_default(0.25)
+    rnd[h, uuid] = 0.125
     zombie = board.iz_place_zombie(0, 8, ZombieType.NORMAL)
 
     # 出生字段必须在跳帧前即时读取,之后的帧只负责让引擎完成清理.
@@ -958,6 +1113,7 @@ def main() -> None:
             assert all(not controller.rnd_enabled(hook) for hook in (*UuidRndHook, *RndHook))
             prepare_board(controller, board)
             configuration(controller)
+            upper_configuration(controller)
             integer_birth(controller, board)
             float_birth(controller, board)
             plant_hooks(controller, board)

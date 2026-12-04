@@ -3,11 +3,19 @@
 植物相关的枚举和类
 """
 import typing
-from enum import IntEnum
+from enum import Enum, IntEnum, auto
 
 from .obj_base import property_i32, property_bool, property_int_enum, ObjId, obj_list, GameObject
 from ..basic import asm
 from ..rp_extend import ObjType
+
+
+class BowlingDirection(Enum):
+    """
+    坚果保龄球的弹射方向
+    """
+    UP = auto()
+    DOWN = auto()
 
 
 class PlantType(IntEnum):

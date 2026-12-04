@@ -2,11 +2,11 @@
 """
 ize测试功能
 """
-from ..basic.inject import InjectedGame  # noqa
-from ..flow.utils import until, delay, VariablePool  # noqa
-from ..rp_extend import Controller  # noqa
-from ..structs.zombie import ZombieStatus, ZombieType, Zombie  # noqa
-from ..structs.plant import PlantStatus, PlantType, Plant  # noqa
-from .iztest import IzTest  # noqa
+from ..basic.inject import InjectedGame as InjectedGame
+from ..flow.utils import until as until, delay as delay, VariablePool as VariablePool
+from ..rp_extend import Controller as Controller
+from ..structs.zombie import ZombieStatus as ZombieStatus, ZombieType as ZombieType, Zombie as Zombie
+from ..structs.plant import PlantStatus as PlantStatus, PlantType as PlantType, Plant as Plant
+from .iztest import IzTest as IzTest
 from .operations import *  # noqa
 from .cond_funcs import *  # noqa
